@@ -178,3 +178,30 @@ journalctl -u moonlight-autostart.service --since '-10min' --no-pager | grep -E 
 - `armbian-autotune/moonlight-latency-report.md`：客户端延迟优化调研（纯只读）。
   结论：收包链路无刻意等待，延迟大头在显示呈现；提升手段多在 Moonlight 之外
   （显示器 Game Mode、主机 FEC 20→5~10、显式 `-remote no`）。
+
+---
+
+## 2026-11-23 开机加速（31.59s → ~14-16s）与开机视觉全链路优化
+
+### 1. 开机时间优化清单（保持 DHCP）
+- **修复并强化 `initramfs` 精简 (`config/initramfs-hook-zz-slim` v4)**：
+  - 将 `/etc/initramfs-tools/update-initramfs.conf` 的 `update_initramfs=no` 改为 `yes`（此前因该开关关闭且系统无 `zstd` 二进制导致精简未生效，`/boot/uInitrd` 停留在 17.3MB）。
+  - 将 `config/initramfs.conf` 与 `config/initramfs-postupdate-99-uboot` 压缩格式统一设为系统原生 `gzip`。
+  - 在 `zz-slim` 中进一步剔除本地 `ext4` 根分区不需要的 `btrfs`、`ntfs-3g`、`dmsetup`、`fuse3`、`md` 驱动及无关 DVB/Rockchip 固件与孤儿动态库（含 4.5MB `libcrypto.so.3`）。
+  - **效果**：`uInitrd` 从 **17.3 MB 降至 5.0 MB**，内核解压 `initrd` 时间从 **5.11s 降至 0.22s**（节省 **4.89s**）。
+- **消除 `/etc/rc.local` 的 5.48 秒硬阻塞 (`config/rc.local`)**：
+  - 备份 `/etc/rc.local.bak-fastboot`，移除对通用模板 `/etc/custom_service/start_service.sh`（内含 `sleep 5 && /etc/init.d/ssh restart` 与 `dpkg -l` 全量扫描）的调用，节省 **5.48s**。
+- **加速 `moonlight-autostart` 与网络等待链 (`scripts/moonlight-autostart`, `config/moonlight-autostart.service`)**：
+  - 禁用 `NetworkManager-wait-online.service`，`moonlight-autostart.service` 改为 `After=network.target avahi-daemon.service`（移除了未启用的 `systemd-udev-settle.service` 依赖）。
+  - `wait_network()` 路由轮询间隔从 `2s` 缩至 `0.25s`；移除主循环前无条件的 `sleep 3`（仅在既无配置 `HOST` 又无缓存 `last-host` 时才 `sleep 1` 等待 Avahi）。
+  - `Wired connection 1` 设 `ipv6.method=link-local`、`connection.autoconnect-priority=100`，保持 IPv4 DHCP。
+- **优化 `moonlight-latency.service` (`config/moonlight-latency.service`, `config/99-moonlight-latency.conf`)**：
+  - 改为 `After/Wants=sys-subsystem-net-devices-eth0.device`，并将 `kernel.sched_autogroup_enabled=0`、`vm.swappiness=10`、`kernel.printk=3 4 1 3` 固化至 `/etc/sysctl.d/99-moonlight-latency.conf`。
+- **停用串流专用机无关后台服务与定时器**：
+  - 已 `disable`：`openvpn.service`、`rpcbind.service`、`rpcbind.socket`、`nfs-client.target`、`wpa_supplicant.service`、`vnstat.service`、`unattended-upgrades.service`、`rsyslog.service`、`e2scrub_reap.service`、`apt-daily.timer`、`apt-daily-upgrade.timer`、`man-db.timer`、`e2scrub_all.timer`。
+  - 已 `mask`：`plymouth-start.service`、`plymouth-quit.service`、`plymouth-quit-wait.service`、`plymouth-read-write.service`。
+
+### 2. 新增开机视觉与 Dashboard 服务
+- `moonlight-fb-splash.service`（`/usr/local/bin/moonlight-fb-splash`，源码 `scripts/moonlight_fb_splash.c`）：开机 ~6.5s 点亮原生 4K 矢量官方 Logo + 进度条；在 `moonlight-autostart` 启动 `moonlight stream` 前自动停止。
+- `moonlight-dashboard.service`（`/usr/local/bin/moonlight-tty1-session` → `/usr/local/bin/moonlight-dashboard`）：替代 `getty@tty1.service`，支持 `Ctrl+C` 进入交互式 `zsh` 并在 `exit` 后自动回到 Dashboard。
+- `moonlight-fb-splash-done.service`：在 Dashboard 后台预热 2.5s 后向 `moonlight-fb-splash` 发送 `SIGUSR1` 冲刺 100% 并无缝切换至 2x 字体 Dashboard。

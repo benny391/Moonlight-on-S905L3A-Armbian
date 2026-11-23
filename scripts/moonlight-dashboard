@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""moonlight-dashboard - live terminal dashboard for the Moonlight autostart service.
+
+Reads the NET:/DRM: statistic lines that moonlight-autostart writes to the
+systemd journal and renders them as a full screen dashboard.  Read only:
+it never touches the stream, the service or the config.
+
+Display only: repaints once per second, Ctrl-C exits.  When stdout is not a
+terminal (pipe, log, cron) it prints a single plain-text frame and exits.
+
+Flags: --once        render a single frame and exit (no alt screen)
+       --ascii       use ASCII instead of Unicode box/blocks
+       --since ARG   backfill window passed to journalctl (default "-15 min")
+"""
+
+import os
+import re
+import sys
+import time
+import shutil
+import signal
+import subprocess
+import threading
+import collections
+
+SERVICE = "moonlight-autostart"
+CONF = "/etc/moonlight-autostart.conf"
+
+NET_RE = re.compile(
+    r"NET: recv=([\d.]+)/([\d.]+)ms queue=([\d.]+)/([\d.]+)ms "
+    r"host=([\d.]+)/([\d.]+)ms rtt=(\d+)/(\d+)ms n=(\d+)")
+DRM_RE = re.compile(
+    r"DRM: ([\d.]+) fps at (\d+x\d+).*?drop=(\d+)\(ovw (\d+)/stale (\d+)\)"
+    r".*?lat=([\d.]+)ms max=([\d.]+)ms dec=([\d.]+)/([\d.]+)ms "
+    r"pkts=(\d+) deq=(\d+) fail=(\d+) per=([\d.]+) hit=(\d+) miss=(\d+)")
+TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+RST = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+CYAN = "\033[36m"
+
+UNI = True
+BOX = dict(tl="┌", tr="┐", bl="└", br="┘", h="─", v="│", ml="├", mr="┤")
+ASCII_BOX = dict(tl="+", tr="+", bl="+", br="+", h="-", v="|", ml="+", mr="+")
+SPARK = "▁▂▃▄▅▆▇█"
+VT_SPARK = "░▒█"          # the linux console font only carries these three blocks
+ASCII_SPARK = ".:-=+*#@"
+FULL, EMPTY = "█", "░"
+
+
+def b(key):
+    return (BOX if UNI else ASCII_BOX)[key]
+
+
+def vlen(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def clamp(text, width):
+    plain = ANSI_RE.sub("", text)
+    if len(plain) <= width:
+        return text
+    return plain[:max(0, width - 1)] + ("…" if UNI else ">")
+
+
+def pad(text, width, align="l"):
+    text = clamp(text, width)
+    fill = " " * (width - vlen(text))
+    if align == "r":
+        return fill + text
+    if align == "c":
+        return fill[: len(fill) // 2] + text + fill[len(fill) // 2:]
+    return text + fill
+
+
+def color(text, code):
+    return text if not sys.stdout.isatty() else code + text + RST
+
+
+def bar(value, vmax, width):
+    if width <= 0:
+        return ""
+    vmax = vmax if vmax > 0 else 1.0
+    n = int(round(max(0.0, min(float(value), float(vmax))) / vmax * width))
+    full = FULL if UNI else "#"
+    empty = EMPTY if UNI else "."
+    return full * n + empty * (width - n)
+
+
+def spark(values, width):
+    if not UNI:
+        chars = ASCII_SPARK
+    elif os.environ.get("TERM", "").startswith("linux"):
+        chars = VT_SPARK
+    else:
+        chars = SPARK
+    vals = list(values)[-width:]
+    if not vals:
+        return ""
+    lo, hi = min(vals), max(vals)
+    if hi - lo < 1e-9:
+        return chars[len(chars) // 2] * len(vals)
+    span = hi - lo
+    return "".join(chars[int(round((v - lo) / span * (len(chars) - 1)))] for v in vals)
+
+
+def read_conf():
+    cfg = {}
+    try:
+        with open(CONF) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.split("#")[0].strip()
+    except OSError:
+        pass
+    return cfg
+
+
+class Collector:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = {}
+        self.history = collections.deque(maxlen=160)
+        self.last_rx = 0.0
+        # True/False once the service tells us; None until the first marker.
+        self.streaming = None
+
+    def feed(self, line):
+        # Exact start/stop markers beat polling pgrep: no subprocess, no lag.
+        if "Starting video stream" in line:
+            self.streaming = True
+        elif "Stopping video stream" in line:
+            self.streaming = False
+        m = TS_RE.match(line)
+        if not m:
+            return
+        ts = m.group(1)
+        with self.lock:
+            w = self.pending.setdefault(ts, {"ts": ts})
+            nm = NET_RE.search(line)
+            if nm:
+                w.update(recv=float(nm.group(1)), recv_max=float(nm.group(2)),
+                         queue=float(nm.group(3)), queue_max=float(nm.group(4)),
+                         host=float(nm.group(5)), host_max=float(nm.group(6)),
+                         rtt=int(nm.group(7)), n=int(nm.group(9)))
+                self.last_rx = time.time()
+            dm = DRM_RE.search(line)
+            if dm:
+                w.update(fps=float(dm.group(1)), mode=dm.group(2),
+                         drop=int(dm.group(3)), ovw=int(dm.group(4)),
+                         stale=int(dm.group(5)), lat=float(dm.group(6)),
+                         lat_max=float(dm.group(7)), dec=float(dm.group(8)),
+                         dec_max=float(dm.group(9)), pkts=int(dm.group(10)),
+                         deq=int(dm.group(11)), fail=int(dm.group(12)),
+                         hit=int(dm.group(14)), miss=int(dm.group(15)))
+                self.last_rx = time.time()
+            if "fps" in w and "recv" in w:
+                if not self.history or self.history[-1]["ts"] != ts:
+                    w["seen"] = time.time()
+                    self.history.append(dict(w))
+                self.pending.pop(ts, None)
+            if len(self.pending) > 8:
+                for k in sorted(self.pending)[:-4]:
+                    self.pending.pop(k, None)
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.history), self.last_rx
+
+
+def journal_lines(since=None, follow=False):
+    cmd = ["journalctl", "-u", SERVICE, "-o", "short-iso", "--no-pager"]
+    if follow:
+        cmd += ["-f", "-n", "0"]
+    else:
+        cmd += ["--since", since]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+
+def stream_worker(col, stop_evt):
+    proc = journal_lines(follow=True)
+    try:
+        for line in proc.stdout:
+            if stop_evt.is_set():
+                break
+            col.feed(line)
+    except Exception:
+        pass
+    finally:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+_svc_cache = {"t": 0.0, "val": ("unknown", False), "host": ""}
+
+
+def service_state():
+    now = time.time()
+    if now - _svc_cache["t"] < 5:
+        return _svc_cache["val"]
+    try:
+        svc = subprocess.run(["systemctl", "is-active", SERVICE],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+    except Exception:
+        svc = "unknown"
+    try:
+        out = subprocess.run(["pgrep", "-af", "moonlight stream"],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+        running = bool(out)
+        hm = re.search(r"moonlight stream (\d+\.\d+\.\d+\.\d+)", out)
+        if hm:
+            _svc_cache["host"] = hm.group(1)
+    except Exception:
+        running = False
+    _svc_cache.update(t=now, val=(svc, running))
+    return svc, running
+
+
+def fmt_age(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return "%ds" % seconds
+    if seconds < 5400:
+        return "%dm" % (seconds // 60)
+    return "%dh%02dm" % (seconds // 3600, seconds % 3600 // 60)
+
+
+def render(col, cfg):
+    size = shutil.get_terminal_size((100, 34))
+    W = max(80, min(size.columns - 2, 190))
+    inner = W - 2
+    place_left = max(0, (size.columns - W) // 2)
+    lines = []
+    hist, last_rx = col.snapshot()
+    if hist:
+        try:
+            age = time.time() - time.mktime(time.strptime(hist[-1]["ts"], "%Y-%m-%dT%H:%M:%S"))
+        except Exception:
+            age = 1e9
+    else:
+        age = 1e9
+    svc, running = service_state()
+    if col.streaming is not None:
+        running = col.streaming
+
+    def top(text_mid, right=""):
+        left = b("tl") + b("h")
+        body = " " + BOLD + text_mid + RST + " "
+        if right:
+            body += b("h") * max(1, inner - vlen(body) - len(right) - 2)
+            body += " " + right + " " + b("h")
+        else:
+            body += b("h") * max(0, inner - vlen(body))
+        return left + body + b("tr")
+
+    def rule(left="", right=""):
+        mid = inner - 2
+        lt = b("h") + (" " + left + " " if left else "")
+        rt = (" " + right + " " if right else "") + b("h")
+        center = mid - vlen(lt) - vlen(rt)
+        if center < 1:
+            left, right = "", ""
+            lt = b("h") * 2
+            rt = b("h") * 2
+            center = max(0, mid - 4)
+        return b("ml") + lt + b("h") * center + rt + b("mr")
+
+    def row(content):
+        return b("v") + pad(" " + content, inner) + b("v")
+
+    def bottom():
+        return b("bl") + b("h") * inner + b("br")
+
+    clock = time.strftime("%H:%M:%S")
+    lines.append(top("MOONLIGHT STREAM DASHBOARD", clock))
+
+    if svc == "active" and running and age < 45:
+        badge = color("●  STREAMING", GREEN)
+    elif svc == "active" and age < 45:
+        badge = color("●  STARTING", YELLOW)
+    elif age < 45:
+        badge = color("●  IDLE", YELLOW)
+    else:
+        badge = color("●  NO DATA", RED)
+
+    src = "%sx%s@%s" % (cfg.get("WIDTH", "?"), cfg.get("HEIGHT", "?"), cfg.get("FPS", "?"))
+    bitrate = cfg.get("BITRATE", "")
+    bitrate = "%d Mb/s" % (int(bitrate) // 1000) if bitrate.isdigit() else "?"
+    mode = hist[-1].get("mode", "-") if hist else "-"
+
+    host_ip = _svc_cache.get("host") or cfg.get("HOST") or "192.168.0.109"
+    lines.append(row(pad(badge, 14) + color("host " + host_ip, DIM)
+                     + color("   service " + svc, DIM)))
+    out_mode = mode + ("@" + cfg.get("FPS", "") if mode != "-" else "")
+    lines.append(row(color("src %s  %s  %s      out %s"
+                           % (src, cfg.get("CODEC", "?"), bitrate, out_mode), DIM)))
+
+    if not hist:
+        lines.append(rule("status", "no samples yet"))
+        lines.append(row(""))
+        lines.append(row(color("  waiting for a NET:/DRM: line from the service.", DIM)))
+        lines.append(row(color("  the box keeps scanning until a Sunshine host answers.", DIM)))
+        lines.append(row(""))
+        lines.append(row(color("  no sample received yet" if not last_rx
+                                else "  last sample %s ago" % fmt_age(age), DIM)))
+        lines.append(bottom())
+        return place(lines, place_left, size.lines)
+
+    p = hist[-1]
+    tot_pkts = sum(w.get("pkts", 0) for w in hist) or 1
+    tot_drop = sum(w.get("drop", 0) for w in hist)
+    tot_hit = sum(w.get("hit", 0) for w in hist)
+    drop_pct = 100.0 * tot_drop / tot_pkts
+    hit_pct = 100.0 * tot_hit / tot_pkts
+
+    left_w = (inner - 3) // 2
+    right_w = inner - left_w - 3
+    bar_l = max(5, left_w - 28)
+    bar_r = max(5, right_w - 30)
+
+    fps = p.get("fps", 0.0)
+    target = float(cfg.get("FPS", 60) or 60)
+    fps_col = GREEN if fps >= target * 0.95 else (YELLOW if fps >= target * 0.75 else RED)
+
+    recv = p.get("recv", 0.0)
+    recv_col = GREEN if recv < 6 else (YELLOW if recv < 8 else RED)
+
+    hostv = p.get("host", 0.0)
+    host_col = GREEN if hostv < 8 else (YELLOW if hostv < 15 else RED)
+
+    lat = p.get("lat", 0.0)
+    lat_col = GREEN if lat < 10 else (YELLOW if lat < 16.7 else RED)
+
+    dec = p.get("dec", 0.0)
+    drop_col = GREEN if drop_pct < 0.5 else (YELLOW if drop_pct < 2 else RED)
+
+    left_rows = [
+        ("fps", "%5.1f / %d" % (fps, int(target)),
+         color(bar(fps, target, bar_l), fps_col)),
+        ("recv", "%5.2f ms  max %5.2f" % (recv, p.get("recv_max", 0)),
+         color(bar(recv, 12, bar_l), recv_col)),
+        ("host", "%5.2f ms  max %5.2f" % (hostv, p.get("host_max", 0)),
+         color(bar(hostv, 20, bar_l), host_col)),
+        ("queue", "%5.2f ms  max %5.2f" % (p.get("queue", 0), p.get("queue_max", 0)),
+         color(bar(p.get("queue", 0), 2, bar_l), DIM)),
+        ("rtt", "%5d ms" % p.get("rtt", 0),
+         color(bar(p.get("rtt", 0), 20, bar_l), DIM)),
+    ]
+    right_rows = [
+        ("vblank", "%5.1f ms  max %5.1f" % (lat, p.get("lat_max", 0)),
+         color(bar(lat, 16.7, bar_r), lat_col)),
+        ("decode", "%5.2f ms  max %5.2f" % (dec, p.get("dec_max", 0)),
+         color(bar(dec, 2, bar_r), GREEN)),
+        ("drop", "%5.2f %%  %d frames" % (drop_pct, tot_drop),
+         color(bar(drop_pct, 5, bar_r), drop_col)),
+        ("hit", "%5.2f %%" % hit_pct,
+         color(bar(hit_pct, 100, bar_r), GREEN if hit_pct > 99 else YELLOW)),
+        ("fail", "%d  stale %d" % (sum(w.get("fail", 0) for w in hist),
+                                        sum(w.get("stale", 0) for w in hist)),
+         color("of %d frames" % tot_pkts, DIM)),
+    ]
+
+    lines.append(rule("window " + p.get("ts", "")[11:], "%d windows" % len(hist)))
+    lines.append(b("v") + pad(" " + BOLD + "THROUGHPUT" + RST, left_w + 1) + b("v")
+                 + pad(" " + BOLD + "PRESENTATION" + RST, right_w + 1) + b("v"))
+    for i in range(max(len(left_rows), len(right_rows))):
+        lt = ""
+        if i < len(left_rows):
+            k, v, g = left_rows[i]
+            lt = pad(k, 6) + pad(v, 21) + g
+        rt = ""
+        if i < len(right_rows):
+            k, v, g = right_rows[i]
+            rt = pad(k, 8) + pad(v, 20) + g
+        lines.append(b("v") + pad(" " + lt, left_w + 1) + b("v")
+                     + pad(" " + rt, right_w + 1) + b("v"))
+
+    sw = inner - 8
+    fps_hist = [w.get("fps", 0) for w in hist]
+    lines.append(rule("history", "fps / recv / host / lat"))
+    lines.append(row(pad("fps", 6) + color(spark(fps_hist, sw), CYAN)))
+    lines.append(row(pad("recv", 6) + color(spark([w.get("recv", 0) for w in hist], sw), CYAN)))
+    if len(lines) < size.lines - 6:
+        lines.append(row(pad("host", 6) + color(spark([w.get("host", 0) for w in hist], sw), CYAN)))
+    if len(lines) < size.lines - 5:
+        lines.append(row(pad("lat", 6) + color(spark([w.get("lat", 0) for w in hist], sw), CYAN)))
+    if len(lines) < size.lines - 4:
+        marks = "".join((FULL if UNI else "#") if w.get("drop", 0) else (EMPTY if UNI else ".")
+                        for w in hist)[-sw:]
+        lines.append(row(pad("drop", 6) + color(marks, YELLOW)))
+
+    lines.append(rule("", ""))
+    lines.append(row(color("  last sample %s ago    %ds window    refresh 1s"
+                           % (fmt_age(age), 15), DIM)))
+    lines.append(bottom())
+    return place(lines, place_left, size.lines)
+
+
+def place(lines, left, rows):
+    """Centre the panel horizontally and vertically on the given terminal."""
+    top = max(0, (rows - len(lines)) // 2)
+    pre = " " * left if left > 0 else ""
+    out = [""] * top
+    out.extend(pre + ln for ln in lines)
+    return out
+
+
+def draw(lines):
+    out = ["\033[H"]
+    for ln in lines:
+        out.append(ln + "\033[K\n")
+    out.append("\033[J")
+    sys.stdout.write("".join(out))
+    sys.stdout.flush()
+
+
+def main():
+    global UNI
+    args = sys.argv[1:]
+    once = "--once" in args
+    if "--ascii" in args:
+        UNI = False
+    since = "-15 min"
+    if "--since" in args:
+        try:
+            since = args[args.index("--since") + 1]
+        except IndexError:
+            pass
+
+    if "--help" in args or "-h" in args:
+        print(__doc__)
+        return 0
+
+    cfg = read_conf()
+    col = Collector()
+
+    try:
+        j = journal_lines(since=since)
+        for line in j.stdout:
+            col.feed(line)
+        try:
+            j.wait(timeout=5)
+        except Exception:
+            j.terminate()
+    except Exception:
+        pass
+
+    interactive_tty = sys.stdout.isatty()
+
+    # Not a terminal, or a single snapshot requested: print one plain frame.
+    if once or not interactive_tty:
+        for ln in render(col, cfg):
+            print(ln if interactive_tty else ANSI_RE.sub("", ln))
+        return 0
+
+    stop_evt = threading.Event()
+    threading.Thread(target=stream_worker, args=(col, stop_evt), daemon=True).start()
+
+    sys.stdout.write("\033[?1049h\033[?25l")
+    sys.stdout.flush()
+
+    def cleanup():
+        stop_evt.set()
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+
+    def bye(*_):
+        cleanup()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, bye)
+    signal.signal(signal.SIGTERM, bye)
+
+    try:
+        while True:
+            # While a stream is running the DRM video plane owns the screen, so
+            # the panel is invisible; skip the repaint instead of poking fbcon
+            # underneath the zero-copy video output.
+            # Journal markers are authoritative; fall back to the process
+            # check so a manually started stream also freezes the panel.
+            streaming = col.streaming or service_state()[1]
+            if not streaming:
+                draw(render(col, cfg))
+            time.sleep(1.0)
+    finally:
+        try:
+            cleanup()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

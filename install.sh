@@ -80,7 +80,8 @@ fi
 
 echo "--- scripts (/usr/local/bin) ---"
 for s in moonlight-autostart moonlight-cpu-map.sh moonlight-irq-affinity.sh \
-         moonlight-latency-apply.sh cec-tv-wake idle-poweroff box-health; do
+         moonlight-latency-apply.sh cec-tv-wake idle-poweroff box-health \
+         moonlight-dashboard moonlight-tty1-session hdmic; do
   install_file "$HERE/scripts/$s" "/usr/local/bin/$s" 755
 done
 install_file "$HERE/scripts/moonlight-autotune.sh" "/etc/moonlight-autotune.sh" 755
@@ -92,10 +93,14 @@ install_file "$HERE/config/initramfs.conf" "/etc/initramfs-tools/initramfs.conf"
 install_file "$HERE/config/initramfs-hook-zz-slim" "/etc/initramfs-tools/hooks/zz-slim" 755
 install_file "$HERE/config/initramfs-postupdate-99-uboot" "/etc/initramfs/post-update.d/99-uboot" 755
 install_file "$HERE/config/journald-volatile.conf" "/etc/systemd/journald.conf.d/10-volatile.conf" 644
+install_file "$HERE/config/99-moonlight-latency.conf" "/etc/sysctl.d/99-moonlight-latency.conf" 644
+install_file "$HERE/config/rc.local" "/etc/rc.local" 755
+install_file "$HERE/scripts/moonlight_fb_splash.c" "/usr/local/src/moonlight_fb_splash.c" 644
 
 echo "--- systemd units ---"
 for u in moonlight-autostart moonlight-autotune moonlight-cpu-map \
-         moonlight-irq-affinity moonlight-latency; do
+         moonlight-irq-affinity moonlight-latency \
+         moonlight-fb-splash moonlight-fb-splash-done moonlight-dashboard; do
   install_file "$HERE/config/$u.service" "/etc/systemd/system/$u.service" 644
 done
 
@@ -122,8 +127,12 @@ fi
 echo "--- enable services (host root only) ---"
 if [ "$ROOT" = "/" ]; then
   run "systemctl daemon-reload"
+  if command -v gcc >/dev/null 2>&1; then
+    run "gcc -O2 -Wall /usr/local/src/moonlight_fb_splash.c -o /usr/local/bin/moonlight-fb-splash -lm"
+  fi
   for u in moonlight-autotune moonlight-irq-affinity moonlight-cpu-map \
-           moonlight-latency moonlight-autostart; do
+           moonlight-latency moonlight-autostart \
+           moonlight-fb-splash moonlight-fb-splash-done moonlight-dashboard; do
     run "systemctl enable '$u.service'"
   done
   echo

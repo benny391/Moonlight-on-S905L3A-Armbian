@@ -1,6 +1,7 @@
 #!/bin/sh
-# zz-slim: strip headless streaming box initramfs (v3)
-# - Removes plymouth graphics stack, udev hwdb, bootsplash, dhclient.
+# zz-slim: strip headless streaming box initramfs (v4)
+# - Removes plymouth graphics stack, udev hwdb, bootsplash, dhclient,
+#   and unused filesystems/tools (btrfs, ntfs-3g, dmsetup, fuse, unused firmware).
 # - Iteratively prunes orphan libs by DT_SONAME vs DT_NEEDED until stable.
 # - Keeps dlopen'd glibc NSS modules explicitly.
 PREREQ=""
@@ -12,12 +13,14 @@ esac
 DIR="${1:-$DESTDIR}"
 [ -n "$DIR" ] && [ -d "$DIR" ] || exit 0
 
-# ---- 1) roots definitely not needed on this headless box ----
+# ---- 1) roots definitely not needed on this headless ext4 box ----
 rm -rf "$DIR/usr/share/plymouth" \
        "$DIR/usr/lib/aarch64-linux-gnu/plymouth" \
        "$DIR/usr/libexec/plymouth" \
        "$DIR/etc/plymouth" \
        "$DIR/usr/share/fonts" \
+       "$DIR/etc/fonts" \
+       "$DIR/var/cache/fontconfig" \
        "$DIR/scripts/init-bottom/plymouth" \
        "$DIR/scripts/init-premount/plymouth" \
        "$DIR/scripts/panic/plymouth"
@@ -25,11 +28,25 @@ rm -f  "$DIR/usr/bin/plymouth" "$DIR/usr/sbin/plymouthd" \
        "$DIR/usr/lib/firmware/bootsplash.armbian" \
        "$DIR/usr/lib/udev/hwdb.bin"
 
-# ---- 2) dhclient chain (local btrfs root, no network mount) ----
+# ---- 2) dhclient chain & unused filesystems (local ext4 root) ----
 rm -f  "$DIR/usr/sbin/dhclient" "$DIR/usr/sbin/dhclient-script" \
        "$DIR/usr/bin/run-parts" \
-       "$DIR/etc/dhcp/dhclient-exit-hooks.d/rfc3442-classless-routes"
-rm -rf "$DIR/etc/dhcp" "$DIR/var/lib/dhcp"
+       "$DIR/etc/dhcp/dhclient-exit-hooks.d/rfc3442-classless-routes" \
+       "$DIR/usr/bin/btrfs" "$DIR/usr/bin/ntfs-3g" \
+       "$DIR/usr/sbin/mount.ntfs" "$DIR/usr/sbin/mount.ntfs-3g" \
+       "$DIR/usr/sbin/mount.fuse3" "$DIR/usr/sbin/dmsetup" \
+       "$DIR/scripts/local-premount/btrfs" "$DIR/scripts/local-premount/ntfs_3g" \
+       "$DIR/scripts/local-bottom/ntfs_3g"
+rm -rf "$DIR/etc/dhcp" "$DIR/var/lib/dhcp" \
+       "$DIR/usr/lib/firmware/rockchip" \
+       "$DIR/usr/lib/modules"/*/kernel/drivers/md
+rm -f  "$DIR/usr/lib/firmware"/dvb-* "$DIR/usr/lib/firmware"/xc*
+
+# Clean removed scripts from ORDER files
+for ord in "$DIR"/scripts/*/ORDER; do
+  [ -f "$ord" ] || continue
+  sed -i '/plymouth/d; /btrfs/d; /ntfs_3g/d' "$ord"
+done
 
 # ---- 3) iterative orphan-lib pruning, comparing DT_SONAME to DT_NEEDED ----
 LIBDIR="$DIR/usr/lib/aarch64-linux-gnu"

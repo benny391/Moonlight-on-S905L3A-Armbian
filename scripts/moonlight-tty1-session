@@ -1,0 +1,20 @@
+#!/bin/bash
+export TERM=linux
+export HOME=/root
+export MOONLIGHT_DASH_ACTIVE=1
+
+# Clear any old scrollback/text on tty1 before starting dashboard behind the splash curtain
+printf "\033c\033[?25l\033[2J\033[H"
+
+# Run dashboard immediately behind the KD_GRAPHICS splash curtain
+/usr/bin/taskset -c 1 /usr/bin/chrt --idle 0 /usr/local/bin/moonlight-dashboard 2>>/var/log/moonlight-dashboard.err
+rc=$?
+
+# Ctrl-C (rc=0 or 130): drop cleanly into an interactive root shell on tty1!
+if [ "$rc" -eq 0 ] || [ "$rc" -eq 130 ]; then
+    setfont /usr/share/consolefonts/Lat15-Fixed16.psf.gz >/dev/null 2>&1 || true
+    printf "\033[?25h\033[2J\033[H"
+    cd /root
+    exec /bin/zsh -l
+fi
+exit "$rc"

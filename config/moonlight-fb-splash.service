@@ -1,0 +1,13 @@
+[Unit]
+Description=Moonlight Boot Splash & Progress Bar (Native 4K fb0)
+DefaultDependencies=no
+Before=systemd-udevd.service local-fs-pre.target sysinit.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/moonlight-fb-splash /usr/local/share/moonlight_logo_4k.bgra 0
+KillSignal=SIGTERM
+TimeoutStopSec=2
+
+[Install]
+WantedBy=sysinit.target

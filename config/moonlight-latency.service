@@ -1,7 +1,7 @@
 [Unit]
 Description=Moonlight low-latency runtime tuning (eth0 coalesce / threaded NAPI / sysctl)
-After=network.target
-Wants=network.target
+After=sys-subsystem-net-devices-eth0.device
+Wants=sys-subsystem-net-devices-eth0.device
 
 [Service]
 Type=oneshot

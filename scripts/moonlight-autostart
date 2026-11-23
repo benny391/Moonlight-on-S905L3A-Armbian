@@ -107,7 +107,7 @@ notice() {
     log "$*"
     # The console dashboard owns tty1 while it is up; the journal keeps the text.
     pgrep -f moonlight-dashboard >/dev/null 2>&1 && return 0
-    printf '\n  >> %s\n' "$*" >/dev/tty1 2>/dev/null || true
+    printf '\n  >> %s\n' "$*" >/dev/null 2>/dev/null || true
 }
 
 warn_bad_credentials() {
@@ -118,9 +118,9 @@ warn_bad_credentials() {
 
 wait_network() {
     local i
-    for ((i = 0; i < 90; i++)); do
+    for ((i = 0; i < 240; i++)); do
         ip -4 route get 1.1.1.1 >/dev/null 2>&1 && return 0
-        sleep 2
+        sleep 0.25
     done
     return 1
 }
@@ -448,7 +448,7 @@ pair_host() {
     else
         log "automatic PIN submission failed; enter PIN $real_pin in the Sunshine web UI"
         printf '\n\n  Moonlight pairing PIN: %s\n  Enter it in Sunshine -> PIN\n\n' \
-            "$real_pin" >/dev/tty1 2>/dev/null || true
+            "$real_pin" >/dev/null 2>/dev/null || true
     fi
 
     for ((i = 0; i < PAIR_WAIT_SECONDS; i++)); do
@@ -556,7 +556,8 @@ main() {
     wait_network || { log "no network, giving up"; exit 1; }
     wait_path "DRM device" /dev/dri/card0 120 || exit 1
     wait_path "video decoder" /dev/video0 120 || exit 1
-    sleep 3   # let avahi-daemon finish probing before the first query
+    # Fast-boot: only wait for avahi if we have no known or cached host IP to direct-probe
+    [ "$HOST" = auto ] && [ ! -s "$HOST_CACHE" ] && sleep 1
 
     while :; do
         round=$((round + 1))
@@ -733,6 +734,7 @@ main() {
             log "ionice -c1 unavailable - falling back to -c2 -n0"
             LAUNCH_PREFIX=("${RT_PREFIX[@]}" nice -n -5 ionice -c2 -n0)
         fi
+        systemctl stop moonlight-fb-splash.service >/dev/null 2>&1 || true
         "${LAUNCH_PREFIX[@]}" stdbuf -o0 -e0 "$MOONLIGHT" stream "$ip" \
             -width "$WIDTH" -height "$HEIGHT" -fps "$FPS" \
             -bitrate "$BITRATE" -packetsize "$PACKETSIZE" -codec "$CODEC" \

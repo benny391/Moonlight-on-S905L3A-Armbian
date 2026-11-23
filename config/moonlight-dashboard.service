@@ -1,0 +1,21 @@
+[Unit]
+Description=Moonlight Console Status Dashboard on tty1 (Ctrl-C for shell)
+After=moonlight-autostart.service
+
+[Service]
+Type=simple
+User=root
+Environment=TERM=linux
+Environment=HOME=/root
+StandardInput=tty
+StandardOutput=tty
+StandardError=append:/var/log/moonlight-dashboard.err
+TTYPath=/dev/tty1
+TTYReset=no
+TTYVHangup=no
+ExecStart=/usr/local/bin/moonlight-tty1-session
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

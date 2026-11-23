@@ -1,0 +1,9 @@
+#!/bin/sh -e
+#
+# rc.local
+#
+# Fast-boot mode for Moonlight dedicated streaming appliance.
+# Original ophub start_service.sh (with 5s sleep + ssh restart + dpkg scan)
+# is bypassed as none of its board-specific hooks apply to M401A/S905L3A.
+
+exit 0

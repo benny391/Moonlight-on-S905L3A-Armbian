@@ -1,0 +1,10 @@
+[Unit]
+Description=Finish Moonlight Boot Splash after Dashboard is warm
+After=moonlight-dashboard.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "sleep 2.5; systemctl kill -s USR1 moonlight-fb-splash.service 2>/dev/null || true; for i in $(seq 1 15); do systemctl is-active -q moonlight-fb-splash.service || break; sleep 0.05; done; /usr/bin/setfont -d /usr/share/consolefonts/Lat15-Fixed16.psf.gz -C /dev/tty1 >/dev/null 2>&1 || true; pkill -WINCH -f \"/usr/local/bin/moonlight-dashboard\" 2>/dev/null || true"
+
+[Install]
+WantedBy=multi-user.target

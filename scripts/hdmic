@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""hdmic - minimal HDMI sink capability query tool.
+
+Supports the two commands used by moonlight-autostart:
+
+  hdmic list     print "WxH @ Hz" for every advertised video mode
+  hdmic native   print the EDID preferred mode as "WxH@Hz"
+
+Data comes from the kernel's DRM EDID sysfs node; no i2c binary needed.
+"""
+
+import glob
+import os
+import sys
+
+EDID_CANDIDATES = [
+    "/sys/class/drm/card0-HDMI-A-1/edid",
+]
+EDID_CANDIDATES += sorted(glob.glob("/sys/class/drm/card*-HDMI-A-*/edid"))
+
+# CEA-861 VIC -> (width, height, refresh). Only the modes that matter for
+# HDMI sink detection are listed; unknown VICs are ignored.
+VIC_MODES = {
+    1: (640, 480, 60),
+    2: (720, 480, 60),
+    3: (720, 480, 60),
+    4: (1280, 720, 60),
+    5: (1920, 1080, 60),
+    16: (1920, 1080, 60),
+    17: (720, 576, 50),
+    18: (720, 576, 50),
+    19: (1280, 720, 50),
+    20: (1920, 1080, 50),
+    21: (1440, 576, 50),
+    22: (1440, 576, 50),
+    31: (1920, 1080, 50),
+    32: (1920, 1080, 24),
+    33: (1920, 1080, 25),
+    34: (1920, 1080, 30),
+    60: (1280, 720, 24),
+    62: (1280, 720, 30),
+    93: (3840, 2160, 24),
+    94: (3840, 2160, 25),
+    95: (3840, 2160, 30),
+    96: (3840, 2160, 50),
+    97: (3840, 2160, 60),
+    98: (4096, 2160, 24),
+    99: (4096, 2160, 25),
+    100: (4096, 2160, 30),
+    101: (4096, 2160, 50),
+    102: (4096, 2160, 60),
+}
+
+
+def read_edid():
+    for path in EDID_CANDIDATES:
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        if len(data) >= 128 and data[:8] == bytes.fromhex("00ffffffffffff00"):
+            return data
+    return None
+
+
+def parse_dtd(raw):
+    if len(raw) < 18:
+        return None
+    pixel_clock = raw[0] | (raw[1] << 8)  # 10 kHz units
+    if pixel_clock == 0:
+        return None
+    h_active = raw[2] | ((raw[4] >> 4) << 8)
+    h_blank = raw[3] | ((raw[4] & 0x0F) << 8)
+    v_active = raw[5] | ((raw[7] >> 4) << 8)
+    v_blank = raw[6] | ((raw[7] & 0x0F) << 8)
+    interlaced = bool(raw[17] & 0x80)
+    if interlaced:
+        v_active *= 2
+        v_blank *= 2
+    h_total = h_active + h_blank
+    v_total = v_active + v_blank
+    if h_total <= 0 or v_total <= 0:
+        return None
+    hz = int(round(pixel_clock * 10000.0 / (h_total * v_total)))
+    if not (10 <= hz <= 240):
+        return None
+    return h_active, v_active, hz
+
+
+def parse_modes(data):
+    modes = []
+
+    # Base block: first detailed timing descriptor is the preferred mode.
+    native = None
+    for off in (0x36, 0x48, 0x5A, 0x6C):
+        m = parse_dtd(data[off:off + 18])
+        if m:
+            if native is None:
+                native = m
+            if m not in modes:
+                modes.append(m)
+
+    # CEA extension: Video Data Block gives the authoritative supported modes
+    # including 4K, which the base DTDs often do not enumerate.
+    if len(data) >= 256 and data[128] == 0x02:
+        ext = data[128:256]
+        dtd_off = ext[2] if 4 <= ext[2] < 128 else 128
+        pos = 4
+        while pos < dtd_off:
+            header = ext[pos]
+            tag = header >> 5
+            length = header & 0x1F
+            payload = ext[pos + 1:pos + 1 + length]
+            if tag == 2:
+                for vic in payload:
+                    if vic in VIC_MODES:
+                        m = VIC_MODES[vic]
+                        if m not in modes:
+                            modes.append(m)
+            elif tag == 7 and payload and payload[0] == 0x0E:
+                # CTA extended tag 0x0E: YCbCr 4:2:0 Video Data Block.
+                # HDMI 2.0 sinks advertise 4K50/60 here even when the
+                # regular Video Data Block only lists 4K24/25/30.
+                for vic in payload[1:]:
+                    if vic in VIC_MODES:
+                        m = VIC_MODES[vic]
+                        if m not in modes:
+                            modes.append(m)
+            pos += 1 + length
+
+    return native, modes
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("list", "native"):
+        print("usage: hdmic list|native", file=sys.stderr)
+        return 2
+
+    data = read_edid()
+    if data is None:
+        return 1
+
+    native, modes = parse_modes(data)
+
+    if sys.argv[1] == "native":
+        if native is None:
+            return 1
+        print("%dx%d@%d" % native)
+        return 0
+
+    for w, h, hz in modes:
+        print("%dx%d @ %d" % (w, h, hz))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

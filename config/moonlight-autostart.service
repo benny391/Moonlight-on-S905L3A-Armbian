@@ -1,10 +1,8 @@
 [Unit]
 Description=Moonlight auto-connect to Sunshine
 Documentation=file:/etc/moonlight-autostart.conf
-After=network-online.target avahi-daemon.service
-Wants=network-online.target avahi-daemon.service
-# Do not start before the local console/fbdev exists.
-After=systemd-udev-settle.service
+After=network.target avahi-daemon.service
+Wants=network.target avahi-daemon.service
 
 [Service]
 Type=simple
