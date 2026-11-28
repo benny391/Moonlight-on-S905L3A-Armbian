@@ -161,7 +161,7 @@ tail -f /var/log/moonlight-autotune.log
 5. **`cpufrequtils` 必须保持 `ENABLE=false`**，否则开机把 governor 改回 schedutil，锁频失效。
 6. **串流参数由用户定，不要擅自改**——当前 `CODEC=h265`、`2560x1440@60`、`OUTPUT=auto`，码率历史上有 25/32/35/40M 的 A/B 测试，以 `config/moonlight-autostart.conf.example` 里的注释为准。
 7. **开机花屏**：定位为电视侧对启动早期信号的响应差异（同盒子换 1080p 显示器不花），不改 U-Boot/内核，详见 [BOOT-AND-FLOWER-SCREEN.md](docs/BOOT-AND-FLOWER-SCREEN.md)。
-8. **显示端延迟压到一个周期以内（游戏段 3.5–5.9ms）**：旧逻辑会锁死在两个周期（32.7ms）且不自愈；现在默认只保持一帧在飞，撞上未扫出就放弃该帧。之后又发现「拿到帧后还会给解码器白等 8ms 看有没有第二帧」，改掉后延迟从 16–19ms 降到 **6.4ms 均值**，最近一场游戏段实测 **3.5–5.9ms**。丢帧率取决于 host：host 死锁 60.000fps 时每约 120 秒出现一轮约 30 秒的成簇丢帧（1.5%，实测 139ppm 相位漂移）；host 帧率浮动时锯齿消失，只丢 0.08%。**不要**用调 host 帧率的方式去修，详见 [moonlight-overwrite-mode-report.md](reports/moonlight-overwrite-mode-report.md)。
+8. **显示端延迟压到一个刷新周期以内（`<16.7ms`，非锁相期望均值 `~8.3ms`）**：旧逻辑等上一帧扫出再提交，60fps 对 60Hz 一旦偶发滑拍就会锁死在两个周期（`32.7ms`）且不自愈；现默认改为零排队覆盖模式（`max_inflight=0`），并去掉「拿到首帧后仍白等 `8ms` 探测第二帧」的固定开销，使上屏等待严格限制在单个 VBlank 周期内。由于主机与电视未锁相，实际等待随两端晶振频差（实测 `76–143ppm`）在 `0–16.7ms` 间呈慢速锯齿漂移（单段采样如 `3.5–5.9ms` 仅代表当次所处相位区间，长期均值约为半周期 `8.3ms`）。当 host 死锁 `60.000fps` 滑过 VBlank 边界时会产生擦肩撞车丢帧，现已通过 `MOONLIGHT_OVW_WAIT_MS=2`（`2ms` 有界宽限等待）救回差 `<2ms` 即可完成翻页的临界帧；而帧率不满 60fps（如 `52–58fps`）时因来帧间隔 `>16.7ms` 天然不追尾，`ovw` 丢帧自然极少（并非浮动消除了频差）。**不要**用静态调 host 帧率的方式去凑（频差随温度漂移，且客户端 `-fps` 用 `atoi` 按整数截断），详见 [moonlight-overwrite-mode-report.md](reports/moonlight-overwrite-mode-report.md)。
 9. **永远不要把 Main10 流打开**：host 一旦按 HEVC Main10 发流，盒子会在开流几秒内**整机锁死**（无 panic、无 watchdog、ARP 不回，只能拔电）；同一颗解码器解 8bit 完全正常。这不是配置问题，是 mainline 的 10bit 路径（MMU + FBC）没跑通。实测过程、源码可疑点、取证通道为何全不通，见 [10bit-hang.md](docs/10bit-hang.md)。
 
 ---
